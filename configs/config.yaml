@@ -1,0 +1,65 @@
+# Drone Face Recognition System — Central Configuration
+
+data:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  image_size: 112
+  min_images_per_person: 10
+  val_split: 0.15
+  class_map_path: "data/processed/class_map.json"
+
+model:
+  backbone: "mobilenet_v3_large"          # mobilenet_v3_large | efficientnet_b0
+  embedding_dim: 512
+  arcface_margin: 0.5
+  arcface_scale: 64
+  pretrained: true
+
+training:
+  epochs: 60
+  batch_size: 32
+  lr: 0.001
+  weight_decay: 0.0005
+  scheduler: "cosine"                     # cosine | step
+  step_size: 20
+  gamma: 0.1
+  num_workers: 4
+  device: "auto"                          # auto | cuda | cpu
+  gradient_clip_max_norm: 5.0
+  val_interval: 5
+  checkpoint_dir: "models/weights"
+  resume_from: null                       # path to checkpoint to resume training
+
+database:
+  index_path: "database/embeddings/faiss.index"
+  metadata_path: "database/embeddings/metadata.json"
+  similarity_threshold: 0.5
+  top_k: 1
+
+inference:
+  detector_model: "yolov8n-face"          # yolov8n-face | retinaface
+  confidence_threshold: 0.6
+  input_size: [640, 640]
+  max_faces_per_frame: 10
+  use_edge_model: false
+
+stream:
+  source: 0                              # 0 for webcam, or RTSP URL string
+  fps_target: 30
+  display: true
+  output_video: null                     # path to save annotated video, null to skip
+  gstreamer_pipeline: "nvarguscamerasrc ! video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1,format=NV12 ! nvvidconv ! video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
+
+edge:
+  export_format: "onnx"                  # onnx | tflite | tensorrt
+  quantize: false
+  precision: "fp16"                      # fp16 | int8
+  onnx_path: "models/weights/face_embedder.onnx"
+  tflite_path: "models/weights/face_embedder.tflite"
+  tensorrt_path: "models/weights/face_embedder.trt"
+  warmup_runs: 10
+
+logging:
+  level: "INFO"
+  tensorboard: true
+  log_dir: "runs"
