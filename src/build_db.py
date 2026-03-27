@@ -6,79 +6,49 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
-import torch
-import torchvision.transforms as T
-from PIL import Image
 
-from src.model import FaceEmbedder
-from src.utils import ensure_dir, get_device, load_config, setup_logging
+from src.model import InsightFaceEmbedder
+from src.utils import ensure_dir, load_config, setup_logging
 
 logger = logging.getLogger("drone_face")
 
-IMAGENET_MEAN = (0.485, 0.456, 0.406)
-IMAGENET_STD = (0.229, 0.224, 0.225)
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 BATCH_SIZE = 32
 
 
-def load_embedder(config: dict[str, Any], device: torch.device) -> FaceEmbedder:
-    model_cfg = config["model"]
-    embedder = FaceEmbedder(
-        backbone_name=model_cfg["backbone"],
-        embedding_dim=model_cfg["embedding_dim"],
-        pretrained=False,
-    )
-
-    ckpt_dir = Path(config["training"]["checkpoint_dir"])
-    ckpt_path = ckpt_dir / "best.pth"
-    checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
-
-    if "model_state_dict" in checkpoint:
-        prefix = "embedder."
-        state = {
-            k[len(prefix):]: v
-            for k, v in checkpoint["model_state_dict"].items()
-            if k.startswith(prefix)
-        }
-        embedder.load_state_dict(state)
-    elif "state_dict" in checkpoint:
-        embedder.load_state_dict(checkpoint["state_dict"])
-    else:
-        embedder.load_state_dict(checkpoint)
-
-    embedder.to(device)
-    embedder.eval()
-    return embedder
-
-
 def extract_embeddings(
-    embedder: FaceEmbedder,
+    embedder: InsightFaceEmbedder,
     image_dir: Path,
     image_size: int,
-    device: torch.device,
 ) -> np.ndarray:
-    transform = T.Compose([
-        T.Resize((image_size, image_size)),
-        T.ToTensor(),
-        T.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
-    ])
-
+    """Read aligned face images and extract embeddings. No CLAHE/denoising —
+    InsightFace was trained on raw faces, so we keep it consistent with inference."""
     paths = sorted(
         p for p in image_dir.iterdir()
         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     )
     if not paths:
-        return np.empty((0, embedder.embedding_dim), dtype=np.float32)
+        return np.empty((0, InsightFaceEmbedder.EMBEDDING_DIM), dtype=np.float32)
 
-    tensors = [transform(Image.open(p).convert("RGB")) for p in paths]
+    faces: list[np.ndarray] = []
+    for p in paths:
+        img = cv2.imread(str(p))
+        if img is None:
+            continue
+        if img.shape[0] != image_size or img.shape[1] != image_size:
+            img = cv2.resize(img, (image_size, image_size))
+        faces.append(img)
+
+    if not faces:
+        return np.empty((0, InsightFaceEmbedder.EMBEDDING_DIM), dtype=np.float32)
 
     all_embeddings: list[np.ndarray] = []
-    with torch.no_grad():
-        for start in range(0, len(tensors), BATCH_SIZE):
-            batch = torch.stack(tensors[start : start + BATCH_SIZE]).to(device)
-            emb = embedder(batch).cpu().numpy()
-            all_embeddings.append(emb)
+    for start in range(0, len(faces), BATCH_SIZE):
+        batch = faces[start: start + BATCH_SIZE]
+        emb = embedder.get_embeddings_batch(batch)
+        all_embeddings.append(emb)
 
     return np.concatenate(all_embeddings, axis=0)
 
@@ -97,10 +67,10 @@ def _cosine_similarity_mean(embeddings: np.ndarray) -> float:
 def build_embedding_database(config_path: str) -> None:
     config = load_config(config_path)
     setup_logging(config)
-    device = get_device(config)
 
-    logger.info("Loading trained embedder from checkpoint")
-    embedder = load_embedder(config, device)
+    logger.info("Loading InsightFace pre-trained recognition model")
+    model_path = config.get("model", {}).get("insightface_model_path", None)
+    embedder = InsightFaceEmbedder(model_path=model_path)
 
     class_map_path = Path(config["data"]["class_map_path"])
     with open(class_map_path, "r") as f:
@@ -109,42 +79,43 @@ def build_embedding_database(config_path: str) -> None:
     processed_dir = Path(config["data"]["processed_dir"])
     image_size: int = config["data"]["image_size"]
 
-    avg_embeddings: list[np.ndarray] = []
+    all_embeddings: list[np.ndarray] = []
     metadata: dict[str, str] = {}
+    global_idx = 0
 
-    for idx, person_name in enumerate(sorted(class_map.keys())):
+    for person_name in sorted(class_map.keys()):
         person_dir = processed_dir / person_name
         if not person_dir.is_dir():
             logger.warning("Directory not found for '%s', skipping", person_name)
             continue
 
-        embeddings = extract_embeddings(embedder, person_dir, image_size, device)
+        embeddings = extract_embeddings(embedder, person_dir, image_size)
         if embeddings.shape[0] == 0:
             logger.warning("No images found for '%s', skipping", person_name)
             continue
 
-        avg_emb = embeddings.mean(axis=0)
-        norm = np.linalg.norm(avg_emb)
-        avg_emb = avg_emb / max(norm, 1e-8)
+        norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
+        embeddings = embeddings / np.clip(norms, 1e-8, None)
 
         intra_sim = _cosine_similarity_mean(embeddings)
         logger.info(
             "%-25s | images: %4d | mean_norm: %.4f | intra_cos_sim: %.4f",
             person_name,
             embeddings.shape[0],
-            float(np.linalg.norm(embeddings, axis=1).mean()),
+            float(norms.mean()),
             intra_sim,
         )
 
-        db_idx = len(avg_embeddings)
-        avg_embeddings.append(avg_emb)
-        metadata[str(db_idx)] = person_name
+        for emb in embeddings:
+            all_embeddings.append(emb)
+            metadata[str(global_idx)] = person_name
+            global_idx += 1
 
-    if not avg_embeddings:
+    if not all_embeddings:
         logger.error("No embeddings collected — aborting database build")
         return
 
-    embedding_matrix = np.stack(avg_embeddings).astype(np.float32)
+    embedding_matrix = np.stack(all_embeddings).astype(np.float32)
 
     try:
         import faiss

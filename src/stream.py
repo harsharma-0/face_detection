@@ -77,9 +77,12 @@ def run_stream(config_path: str) -> None:
         else:
             logger.info("Recording to %s", output_video_path)
 
+    recognize_every: int = stream_cfg.get("recognize_every", 3)
+
     frame_times: collections.deque[float] = collections.deque(maxlen=30)
     total_frames = 0
     stream_start = time.monotonic()
+    last_results: list = []
 
     try:
         while True:
@@ -90,8 +93,10 @@ def run_stream(config_path: str) -> None:
                 logger.warning("Empty frame received — source may have disconnected")
                 break
 
-            results = pipeline.process_frame(frame)
-            annotated_frame = pipeline.draw_results(frame, results)
+            if total_frames % recognize_every == 0:
+                last_results = pipeline.process_frame(frame)
+
+            annotated_frame = pipeline.draw_results(frame, last_results)
 
             if display:
                 cv2.imshow("Drone Face Recognition", annotated_frame)
@@ -106,7 +111,7 @@ def run_stream(config_path: str) -> None:
             elapsed = time.monotonic() - loop_start
             frame_times.append(elapsed)
 
-            if total_frames % 30 == 0:
+            if total_frames % 60 == 0:
                 avg_frame_time = sum(frame_times) / len(frame_times)
                 rolling_fps = 1.0 / avg_frame_time if avg_frame_time > 0 else 0.0
                 logger.info(

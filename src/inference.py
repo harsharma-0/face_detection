@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from src.data_pipeline import align_face
-from src.model import FaceEmbedder
+from src.model import InsightFaceEmbedder
 from src.utils import Timer, draw_bbox, get_device
 
 logger = logging.getLogger("drone_face")
@@ -127,15 +127,11 @@ class FaceRecognitionPipeline:
         # ---------- detector ----------
         self._detector = FaceDetector(config, self._device)
 
-        # ---------- embedder ----------
-        if self._use_edge:
-            from edge.edge_runner import EdgeRunner
-
-            self._edge_runner: Any = EdgeRunner(config)
-            self._embedder: FaceEmbedder | None = None
-        else:
-            self._embedder = self._load_embedder(config, model_cfg)
-            self._edge_runner = None
+        # ---------- embedder (InsightFace pre-trained) ----------
+        insightface_path = model_cfg.get("insightface_model_path", None)
+        self._insightface_embedder = InsightFaceEmbedder(
+            model_path=insightface_path,
+        )
 
         # ---------- FAISS index + metadata ----------
         self._index: faiss.Index = faiss.read_index(str(Path(db_cfg["index_path"])))
@@ -146,57 +142,13 @@ class FaceRecognitionPipeline:
         with open(Path(db_cfg["metadata_path"]), "r") as fh:
             self._metadata: dict[str, str] = json.load(fh)
 
-        # ---------- pre-allocated buffers ----------
-        self._batch_buf = torch.zeros(
-            self._max_faces, 3, self._image_size, self._image_size,
-            dtype=torch.float32,
-            device=self._device,
-        )
-        self._norm_mean = torch.tensor(
-            [0.485, 0.456, 0.406], dtype=torch.float32, device=self._device,
-        ).view(3, 1, 1)
-        self._norm_std = torch.tensor(
-            [0.229, 0.224, 0.225], dtype=torch.float32, device=self._device,
-        ).view(3, 1, 1)
-
         # ---------- FPS bookkeeping ----------
         self._frame_times: deque[float] = deque(maxlen=30)
 
         logger.info(
-            "Pipeline ready — device=%s, edge=%s, index_size=%d",
-            self._device, self._use_edge, self._index.ntotal,
+            "Pipeline ready — device=%s, index_size=%d",
+            self._device, self._index.ntotal,
         )
-
-    # ------------------------------------------------------------------
-    # Initialisation helpers
-    # ------------------------------------------------------------------
-
-    def _load_embedder(
-        self, config: dict[str, Any], model_cfg: dict[str, Any],
-    ) -> FaceEmbedder:
-        embedder = FaceEmbedder(
-            backbone_name=model_cfg["backbone"],
-            embedding_dim=int(model_cfg["embedding_dim"]),
-            pretrained=bool(model_cfg["pretrained"]),
-        )
-        ckpt_path = Path(config["training"]["checkpoint_dir"]) / "best.pth"
-        ckpt = torch.load(ckpt_path, map_location=self._device, weights_only=False)
-
-        if "embedder" in ckpt:
-            embedder.load_state_dict(ckpt["embedder"])
-        elif "model_state_dict" in ckpt:
-            prefix = "embedder."
-            state = {
-                k[len(prefix):]: v
-                for k, v in ckpt["model_state_dict"].items()
-                if k.startswith(prefix)
-            }
-            embedder.load_state_dict(state)
-        else:
-            embedder.load_state_dict(ckpt)
-
-        embedder.to(self._device).eval()
-        return embedder
 
     # ------------------------------------------------------------------
     # Per-face helpers (called inside the hot loop)
@@ -217,37 +169,31 @@ class FaceRecognitionPipeline:
                 face, (self._image_size, self._image_size),
                 interpolation=cv2.INTER_LINEAR,
             )
+
         return face
 
-    def _preprocess_to_buffer(
-        self, crops: list[np.ndarray], n: int,
-    ) -> torch.Tensor:
-        """Write *n* BGR crops into the pre-allocated batch tensor and normalise."""
-        for i in range(n):
-            rgb = cv2.cvtColor(crops[i], cv2.COLOR_BGR2RGB)
-            t = torch.from_numpy(rgb.transpose(2, 0, 1)).to(
-                device=self._device, dtype=torch.float32, non_blocking=True,
-            )
-            t.div_(255.0)
-            self._batch_buf[i] = t
-
-        batch = self._batch_buf[:n]
-        batch.sub_(self._norm_mean).div_(self._norm_std)
-        return batch
-
     def _search(self, embeddings: np.ndarray) -> list[tuple[str, float]]:
-        distances, indices = self._index.search(embeddings, self._top_k)
+        k = min(self._top_k, self._index.ntotal)
+        if k == 0:
+            return [("unknown", 0.0)] * len(embeddings)
+
+        distances, indices = self._index.search(embeddings, k)
         out: list[tuple[str, float]] = []
         for i in range(len(embeddings)):
-            idx = int(indices[i, 0])
-            dist = float(distances[i, 0])
-            sim = dist if self._is_ip else 1.0 / (1.0 + dist)
+            sims = distances[i] if self._is_ip else 1.0 / (1.0 + distances[i])
+            valid = [(self._metadata.get(str(int(indices[i, j])), "unknown"), float(sims[j]))
+                     for j in range(k)
+                     if int(indices[i, j]) >= 0 and float(sims[j]) >= self._sim_thresh]
 
-            if idx >= 0 and sim >= self._sim_thresh:
-                name = self._metadata.get(str(idx), "unknown")
-            else:
-                name = "unknown"
-            out.append((name, sim))
+            if not valid:
+                out.append(("unknown", float(sims[0]) if k > 0 else 0.0))
+                continue
+
+            from collections import Counter
+            votes = Counter(name for name, _ in valid)
+            best_name = votes.most_common(1)[0][0]
+            best_sim = max(s for n, s in valid if n == best_name)
+            out.append((best_name, best_sim))
         return out
 
     # ------------------------------------------------------------------
@@ -271,16 +217,9 @@ class FaceRecognitionPipeline:
         with Timer() as t_align:
             crops = [self._align_crop(frame, d) for d in detections]
 
-        # EMBED (single batched forward pass)
+        # EMBED (InsightFace pre-trained model)
         with Timer() as t_emb:
-            if self._use_edge:
-                emb_np = np.stack(
-                    [self._edge_runner.run(c) for c in crops],
-                ).astype(np.float32)
-            else:
-                batch = self._preprocess_to_buffer(crops, n)
-                with torch.no_grad():
-                    emb_np = self._embedder(batch).cpu().numpy()  # type: ignore[union-attr]
+            emb_np = self._insightface_embedder.get_embeddings_batch(crops)
 
         # SEARCH
         with Timer() as t_search:
@@ -296,13 +235,10 @@ class FaceRecognitionPipeline:
             for det, (name, score) in zip(detections, matches)
         ]
 
+        match_str = " | ".join(f"{r['name']}={r['score']:.3f}" for r in results)
         logger.debug(
-            "det=%.1fms align=%.1fms emb=%.1fms search=%.1fms | faces=%d",
-            t_det.elapsed_ms,
-            t_align.elapsed_ms,
-            t_emb.elapsed_ms,
-            t_search.elapsed_ms,
-            n,
+            "faces=%d | %s | det=%.0fms emb=%.0fms",
+            n, match_str, t_det.elapsed_ms, t_emb.elapsed_ms,
         )
         return results
 

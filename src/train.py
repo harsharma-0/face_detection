@@ -184,6 +184,9 @@ def train(config_path: str) -> None:
         logger.info("Resumed from checkpoint %s at epoch %d", resume_path, start_epoch)
 
     best_accuracy = 0.0
+    best_val_loss = float("inf")
+    patience: int = t_cfg.get("early_stopping_patience", 10)
+    epochs_without_improvement = 0
     tb_writer = getattr(logger, "tb_writer", None)
 
     for epoch in range(start_epoch, epochs):
@@ -202,7 +205,8 @@ def train(config_path: str) -> None:
 
             loss_meter.update(loss.item(), images.size(0))
 
-        scheduler.step()
+        if len(train_loader) > 0:
+            scheduler.step()
 
         logger.info("Epoch [%d/%d]  train_loss=%.4f  lr=%.6f",
                      epoch + 1, epochs, loss_meter.avg, optimizer.param_groups[0]["lr"])
@@ -218,11 +222,28 @@ def train(config_path: str) -> None:
                 tb_writer.add_scalar("val/loss", metrics["val_loss"], epoch + 1)
                 tb_writer.add_scalar("val/accuracy", metrics["val_accuracy"], epoch + 1)
 
+            improved = False
             if metrics["val_accuracy"] > best_accuracy:
                 best_accuracy = metrics["val_accuracy"]
+                improved = True
+            if metrics["val_loss"] < best_val_loss:
+                best_val_loss = metrics["val_loss"]
+                improved = True
+
+            if improved:
+                epochs_without_improvement = 0
                 save_checkpoint(model, optimizer, scheduler, epoch + 1, loss_meter.avg,
                                 ckpt_dir / "best.pth")
-                logger.info("New best model saved (accuracy=%.4f)", best_accuracy)
+                logger.info("New best model saved (accuracy=%.4f, val_loss=%.4f)",
+                            best_accuracy, best_val_loss)
+            else:
+                epochs_without_improvement += val_interval
+                logger.info("No improvement for %d epochs (patience=%d)",
+                            epochs_without_improvement, patience)
+
+            if epochs_without_improvement >= patience:
+                logger.info("Early stopping triggered at epoch %d", epoch + 1)
+                break
 
         save_checkpoint(model, optimizer, scheduler, epoch + 1, loss_meter.avg,
                         ckpt_dir / "latest.pth")

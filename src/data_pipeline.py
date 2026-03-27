@@ -39,21 +39,69 @@ def align_face(image: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
     return aligned
 
 
-def get_augmentation_pipeline(image_size: int) -> A.Compose:
+def preprocess_face(image: np.ndarray) -> np.ndarray | None:
+    """OpenCV-based quality checks and cleaning for a cropped face image.
+
+    Returns the cleaned image, or None if the image fails quality checks.
+    """
+    if image is None or image.size == 0:
+        return None
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    laplacian_var = cv2.Laplacian(gray, cv2.CV_64F).var()
+    if laplacian_var < 30.0:
+        logger.debug("Skipping blurry image (laplacian=%.1f)", laplacian_var)
+        return None
+
+    mean_brightness = gray.mean()
+    if mean_brightness < 20 or mean_brightness > 240:
+        logger.debug("Skipping over/under-exposed image (mean=%.1f)", mean_brightness)
+        return None
+
+    image = cv2.fastNlMeansDenoisingColored(image, None, 6, 6, 7, 21)
+
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+    l_channel = clahe.apply(l_channel)
+    image = cv2.cvtColor(cv2.merge([l_channel, a_channel, b_channel]), cv2.COLOR_LAB2BGR)
+
+    return image
+
+
+def get_train_transform(image_size: int) -> A.Compose:
     return A.Compose(
         [
             A.HorizontalFlip(p=0.5),
             A.RandomBrightnessContrast(
-                brightness_limit=0.2, contrast_limit=0.2, p=0.5
+                brightness_limit=0.3, contrast_limit=0.3, p=0.5
             ),
             A.GaussianBlur(blur_limit=(3, 7), p=0.3),
-            A.Rotate(limit=15, p=0.5),
+            A.Rotate(limit=20, p=0.5),
             A.CoarseDropout(
-                max_holes=4, max_height=12, max_width=12, p=0.3
+                num_holes_range=(1, 4),
+                hole_height_range=(4, 12),
+                hole_width_range=(4, 12),
+                p=0.3,
             ),
             A.ColorJitter(
-                brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1, p=0.3
+                brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1, p=0.4
             ),
+            A.GaussNoise(p=0.2),
+            A.Perspective(scale=(0.02, 0.05), p=0.3),
+            A.Resize(image_size, image_size),
+            A.Normalize(
+                mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+            ),
+            ToTensorV2(),
+        ]
+    )
+
+
+def get_val_transform(image_size: int) -> A.Compose:
+    return A.Compose(
+        [
             A.Resize(image_size, image_size),
             A.Normalize(
                 mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
@@ -266,29 +314,40 @@ def create_dataloaders(
 
     class_map: dict[str, int] = json.loads(class_map_path.read_text())
 
-    transform = get_augmentation_pipeline(image_size)
-    dataset = FaceDataset(processed_dir, class_map, transform=transform)
+    train_transform = get_train_transform(image_size)
+    val_transform = get_val_transform(image_size)
 
-    val_size = int(len(dataset) * val_split)
-    train_size = len(dataset) - val_size
-    train_ds, val_ds = random_split(
-        dataset, [train_size, val_size], generator=torch.Generator().manual_seed(42)
+    full_dataset = FaceDataset(processed_dir, class_map, transform=None)
+    total = len(full_dataset)
+    val_size = int(total * val_split)
+    train_size = total - val_size
+
+    gen = torch.Generator().manual_seed(42)
+    train_indices, val_indices = torch.utils.data.random_split(
+        range(total), [train_size, val_size], generator=gen,
     )
 
+    train_ds = FaceDataset(processed_dir, class_map, transform=train_transform)
+    val_ds = FaceDataset(processed_dir, class_map, transform=val_transform)
+
+    train_ds = torch.utils.data.Subset(train_ds, train_indices.indices)
+    val_ds = torch.utils.data.Subset(val_ds, val_indices.indices)
+
+    effective_batch = min(batch_size, train_size) if train_size > 0 else batch_size
     train_loader = DataLoader(
         train_ds,
-        batch_size=batch_size,
+        batch_size=effective_batch,
         shuffle=True,
         num_workers=num_workers,
-        pin_memory=True,
-        drop_last=True,
+        pin_memory=torch.cuda.is_available(),
+        drop_last=(train_size > effective_batch),
     )
     val_loader = DataLoader(
         val_ds,
-        batch_size=batch_size,
+        batch_size=min(batch_size, max(val_size, 1)),
         shuffle=False,
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=torch.cuda.is_available(),
     )
 
     logger.info(

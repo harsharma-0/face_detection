@@ -1,0 +1,14 @@
+{
+  "num_classes": 2,
+  "image_size": 112,
+  "per_person": {
+    "Kundan": {
+      "processed": 35,
+      "skipped": 1
+    },
+    "Subhash": {
+      "processed": 22,
+      "skipped": 2
+    }
+  }
+}
