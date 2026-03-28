@@ -3,16 +3,63 @@ from __future__ import annotations
 import argparse
 import collections
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 
 from src.inference import FaceRecognitionPipeline
 from src.utils import load_config, setup_logging
 
 logger = logging.getLogger("drone_face")
+
+_MAX_RECONNECT_ATTEMPTS = 5
+_RECONNECT_DELAY_SEC = 3.0
+
+
+class ThreadedFrameReader:
+    """Continuously reads frames in a background thread, keeping only the latest.
+
+    This prevents RTSP buffer buildup that causes increasing lag when
+    processing is slower than the camera frame rate.
+    """
+
+    def __init__(self, cap: cv2.VideoCapture) -> None:
+        self._cap = cap
+        self._lock = threading.Lock()
+        self._frame: np.ndarray | None = None
+        self._ret = False
+        self._running = True
+        self._consecutive_failures = 0
+        self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._thread.start()
+
+    def _reader_loop(self) -> None:
+        while self._running:
+            ret, frame = self._cap.read()
+            with self._lock:
+                self._ret = ret
+                if ret and frame is not None:
+                    self._frame = frame
+                    self._consecutive_failures = 0
+                else:
+                    self._consecutive_failures += 1
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        with self._lock:
+            return self._ret, self._frame.copy() if self._frame is not None else None
+
+    @property
+    def consecutive_failures(self) -> int:
+        with self._lock:
+            return self._consecutive_failures
+
+    def stop(self) -> None:
+        self._running = False
+        self._thread.join(timeout=3.0)
 
 
 def open_video_capture(config: dict[str, Any]) -> cv2.VideoCapture:
@@ -31,10 +78,7 @@ def open_video_capture(config: dict[str, Any]) -> cv2.VideoCapture:
             )
         cap = cv2.VideoCapture(gst_pipeline, cv2.CAP_GSTREAMER)
     elif isinstance(source, str) and source.startswith("rtsp://"):
-        if gst_pipeline:
-            cap = cv2.VideoCapture(gst_pipeline, cv2.CAP_GSTREAMER)
-        else:
-            cap = cv2.VideoCapture(source)
+        cap = cv2.VideoCapture(source)
     else:
         cap = cv2.VideoCapture(source)
 
@@ -45,6 +89,22 @@ def open_video_capture(config: dict[str, Any]) -> cv2.VideoCapture:
 
     logger.info("Opened video source: %s", source)
     return cap
+
+
+def _try_reconnect(config: dict[str, Any]) -> cv2.VideoCapture | None:
+    source = config.get("stream", {}).get("source", 0)
+    for attempt in range(1, _MAX_RECONNECT_ATTEMPTS + 1):
+        logger.warning(
+            "Reconnect attempt %d/%d to %s ...",
+            attempt, _MAX_RECONNECT_ATTEMPTS, source,
+        )
+        time.sleep(_RECONNECT_DELAY_SEC)
+        try:
+            cap = open_video_capture(config)
+            return cap
+        except RuntimeError:
+            continue
+    return None
 
 
 def run_stream(config_path: str) -> None:
@@ -79,8 +139,11 @@ def run_stream(config_path: str) -> None:
 
     recognize_every: int = stream_cfg.get("recognize_every", 3)
 
+    reader = ThreadedFrameReader(cap)
+
     frame_times: collections.deque[float] = collections.deque(maxlen=30)
     total_frames = 0
+    dropped_frames = 0
     stream_start = time.monotonic()
     last_results: list = []
 
@@ -88,10 +151,27 @@ def run_stream(config_path: str) -> None:
         while True:
             loop_start = time.monotonic()
 
-            ret, frame = cap.read()
+            ret, frame = reader.read()
+
             if not ret or frame is None:
-                logger.warning("Empty frame received — source may have disconnected")
-                break
+                if reader.consecutive_failures > fps_target * 2:
+                    logger.warning("Stream lost — attempting reconnect")
+                    reader.stop()
+                    cap.release()
+                    new_cap = _try_reconnect(config)
+                    if new_cap is None:
+                        logger.error("All reconnect attempts failed — exiting")
+                        break
+                    cap = new_cap
+                    reader = ThreadedFrameReader(cap)
+                    logger.info("Reconnected successfully")
+                    continue
+                time.sleep(0.01)
+                continue
+
+            if frame.shape[0] == 0 or frame.shape[1] == 0:
+                dropped_frames += 1
+                continue
 
             if total_frames % recognize_every == 0:
                 last_results = pipeline.process_frame(frame)
@@ -115,7 +195,8 @@ def run_stream(config_path: str) -> None:
                 avg_frame_time = sum(frame_times) / len(frame_times)
                 rolling_fps = 1.0 / avg_frame_time if avg_frame_time > 0 else 0.0
                 logger.info(
-                    "Frames: %d | Rolling avg FPS: %.1f", total_frames, rolling_fps
+                    "Frames: %d | FPS: %.1f | dropped: %d",
+                    total_frames, rolling_fps, dropped_frames,
                 )
 
             sleep_time = target_delay - elapsed
@@ -126,6 +207,7 @@ def run_stream(config_path: str) -> None:
         logger.info("KeyboardInterrupt — shutting down stream")
 
     finally:
+        reader.stop()
         cap.release()
         if writer is not None:
             writer.release()
@@ -135,8 +217,9 @@ def run_stream(config_path: str) -> None:
         total_elapsed = time.monotonic() - stream_start
         avg_fps = total_frames / total_elapsed if total_elapsed > 0 else 0.0
         logger.info(
-            "Stream ended — %d frames processed in %.1fs (avg %.1f FPS)",
+            "Stream ended — %d frames processed, %d dropped in %.1fs (avg %.1f FPS)",
             total_frames,
+            dropped_frames,
             total_elapsed,
             avg_fps,
         )

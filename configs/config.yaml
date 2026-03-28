@@ -44,11 +44,11 @@ inference:
   use_edge_model: false
 
 stream:
-  source: 0                              # 0 for webcam, or RTSP URL string
-  fps_target: 30
-  recognize_every: 3                     # run full recognition every N frames (1=every frame)
+  source: "rtsp://192.168.168.9:8554/cam1" # 0 for webcam, or RTSP URL string
+  fps_target: 15                           # 15 is smoother on CPU-only Jetson
+  recognize_every: 5                       # run recognition every N frames to reduce CPU load
   display: true
-  output_video: null                     # path to save annotated video, null to skip
+  output_video: null                       # path to save annotated video, null to skip
   gstreamer_pipeline: "nvarguscamerasrc ! video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1,format=NV12 ! nvvidconv ! video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
 
 edge:
@@ -62,5 +62,5 @@ edge:
 
 logging:
   level: "INFO"
-  tensorboard: true
+  tensorboard: false
   log_dir: "runs"
